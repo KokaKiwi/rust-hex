@@ -37,6 +37,7 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec, vec::Vec};
 
+use core::convert::TryInto;
 use core::iter;
 
 mod error;
@@ -216,6 +217,43 @@ fn val(bytes: &[u8], idx: usize) -> Result<u8, FromHexError> {
     Ok((upper << 4) | lower)
 }
 
+/// Number of raw bytes which `decode_block` produces.
+const DECODE_BLOCK: usize = 16;
+
+/// The value of a hex digit, or something above 15 if `c` is not a hex digit.
+///
+/// This gives the same values as `DECODE_TABLE`, but the compiler can apply it
+/// to many bytes at once.
+#[inline]
+fn nibble(c: u8) -> u8 {
+    // `b'0'..=b'9'` wraps around to `0xf6..=0xff`, the very top of the range.
+    // The saturating subtraction then leaves only those at `0xf0..=0xf9`, and
+    // everything else below that.
+    let digit = c
+        .wrapping_sub(b'9' + 1)
+        .saturating_sub(6)
+        .wrapping_sub(0xf0);
+    // Clearing bit 5 maps lowercase letters to uppercase ones.
+    let letter = (c & !0x20).wrapping_sub(b'A').saturating_add(10);
+    digit.min(letter)
+}
+
+/// Decodes a whole block, or returns `None` if it contains an invalid digit.
+#[inline]
+fn decode_block(data: &[u8; 2 * DECODE_BLOCK]) -> Option<[u8; DECODE_BLOCK]> {
+    let nibbles = data.map(nibble);
+    // Looking at all digits before branching allows for vectorization.
+    if nibbles.iter().fold(0, |max, &n| max.max(n)) > 15 {
+        return None;
+    }
+
+    let mut out = [0; DECODE_BLOCK];
+    for (byte, pair) in out.iter_mut().zip(nibbles.chunks_exact(2)) {
+        *byte = (pair[0] << 4) | pair[1];
+    }
+    Some(out)
+}
+
 #[cfg(feature = "alloc")]
 impl FromHex for Vec<u8> {
     type Error = FromHexError;
@@ -328,8 +366,20 @@ pub fn decode_to_slice<T: AsRef<[u8]>>(data: T, out: &mut [u8]) -> Result<(), Fr
         return Err(FromHexError::InvalidStringLength);
     }
 
-    for (i, (data, byte)) in data.chunks_exact(2).zip(out).enumerate() {
-        *byte = val(data, 2 * i)?;
+    let mut done = 0;
+    let blocks = data.chunks_exact(2 * DECODE_BLOCK);
+    for (data, out) in blocks.zip(out.chunks_exact_mut(DECODE_BLOCK)) {
+        match decode_block(data.try_into().unwrap()) {
+            Some(block) => out.copy_from_slice(&block),
+            // The loop below finds the invalid digit.
+            None => break,
+        }
+        done += DECODE_BLOCK;
+    }
+
+    let rest = data[2 * done..].chunks_exact(2).zip(&mut out[done..]);
+    for (i, (data, byte)) in rest.enumerate() {
+        *byte = val(data, 2 * (done + i))?;
     }
 
     Ok(())
@@ -370,6 +420,27 @@ fn byte2hex(byte: u8, table: &[u8; 16]) -> (u8, u8) {
     (high, low)
 }
 
+/// Number of raw bytes which `encode_block` takes.
+const ENCODE_BLOCK: usize = 64;
+
+/// Encodes a whole block into `output`, which must be twice as long.
+///
+/// This gives the same digits as `byte2hex`, but uses arithmetic instead of a
+/// table, which allows for vectorization.
+#[inline]
+fn encode_block(input: &[u8; ENCODE_BLOCK], output: &mut [u8], table: &[u8; 16]) {
+    // The distance from the end of the decimal digits to the first letter.
+    let gap = table[10] - (b'9' + 1);
+    let digit = |nibble: u8| nibble + b'0' + if nibble > 9 { gap } else { 0 };
+
+    let high = input.map(|byte| digit(byte >> 4));
+    let low = input.map(|byte| digit(byte & 0x0f));
+    for (output, (high, low)) in output.chunks_exact_mut(2).zip(high.iter().zip(&low)) {
+        output[0] = *high;
+        output[1] = *low;
+    }
+}
+
 fn encode_to_slice_inner(
     input: &[u8],
     output: &mut [u8],
@@ -379,7 +450,14 @@ fn encode_to_slice_inner(
         return Err(FromHexError::InvalidStringLength);
     }
 
-    for (byte, output) in input.iter().zip(output.chunks_exact_mut(2)) {
+    let mut blocks = input.chunks_exact(ENCODE_BLOCK);
+    let mut out_blocks = output.chunks_exact_mut(2 * ENCODE_BLOCK);
+    for (input, output) in (&mut blocks).zip(&mut out_blocks) {
+        encode_block(input.try_into().unwrap(), output, table);
+    }
+
+    let rest = blocks.remainder().iter();
+    for (byte, output) in rest.zip(out_blocks.into_remainder().chunks_exact_mut(2)) {
         let (high, low) = byte2hex(*byte, table);
         output[0] = high;
         output[1] = low;
@@ -453,6 +531,62 @@ pub fn encode_to_slice_upper<T: AsRef<[u8]>>(
 mod test {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_nibble_matches_decode_table() {
+        for c in 0..=u8::MAX {
+            match DECODE_TABLE[c as usize] {
+                u8::MAX => assert!(nibble(c) > 15, "{:#x}", c),
+                value => assert_eq!(nibble(c), value, "{:#x}", c),
+            }
+        }
+    }
+
+    #[test]
+    fn test_blocks_match_tables() {
+        // Every byte value, at every length around the block sizes.
+        let mut input = [0; 256];
+        for (i, byte) in input.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+
+        for len in (0..=2 * ENCODE_BLOCK + 1).chain(Some(256)) {
+            let input = &input[256 - len..];
+            for table in [HEX_CHARS_LOWER, HEX_CHARS_UPPER] {
+                let mut hex = [0; 512];
+                let hex = &mut hex[..2 * len];
+                encode_to_slice_inner(input, hex, table).unwrap();
+                for (byte, pair) in input.iter().zip(hex.chunks_exact(2)) {
+                    assert_eq!((pair[0], pair[1]), byte2hex(*byte, table));
+                }
+
+                let mut decoded = [0; 256];
+                decode_to_slice(&hex, &mut decoded[..len]).unwrap();
+                assert_eq!(&decoded[..len], input);
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_to_slice_invalid_digit_in_any_position() {
+        for len in 1..=2 * DECODE_BLOCK + 1 {
+            for index in 0..2 * len {
+                let mut hex = [b'7'; 2 * (2 * DECODE_BLOCK + 1)];
+                // A later invalid digit must not be the one that is reported.
+                hex[2 * len - 1] = b'x';
+                hex[index] = b'g';
+
+                let mut out = [1; 2 * DECODE_BLOCK + 1];
+                assert_eq!(
+                    decode_to_slice(&hex[..2 * len], &mut out[..len]),
+                    Err(FromHexError::InvalidHexCharacter { c: 'g', index })
+                );
+                // Only the bytes before the invalid digit are written.
+                assert!(out[..index / 2].iter().all(|&byte| byte == 0x77));
+                assert!(out[index / 2..].iter().all(|&byte| byte == 1));
+            }
+        }
+    }
 
     #[test]
     fn test_encode_to_slice() {
