@@ -59,6 +59,16 @@ environment you can turn this off by adding the following
 hex = { version = "0.4", default-features = false }
 ```
 
+This also disables the `alloc` feature. Without `alloc`, use `encode_to_slice` and
+`decode_to_slice` with caller-provided buffers.
+If your `no_std` environment supports allocation and you want `encode`,
+`encode_upper`, or `decode`, explicitly enable `alloc`:
+
+```toml
+[dependencies]
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+```
+
 ## Features
 
 - `std`:
